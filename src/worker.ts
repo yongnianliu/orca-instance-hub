@@ -8,6 +8,7 @@ import {
   DEFAULT_DATA_ROOT_DISPLAY,
   RESERVED_MAIN_ORCA_PORT,
   slugifyInstanceName,
+  validatePortCandidate,
   type CreateInstanceInput,
   type InstanceConfig,
   type InstancesSnapshot,
@@ -71,6 +72,7 @@ function sanitizeConfig(raw: unknown): InstanceConfig | null {
     port: r.port,
     bind: typeof r.bind === 'string' && r.bind.trim() ? r.bind.trim() : DEFAULT_BIND_ADDRESS,
     autoStart: typeof r.autoStart === 'boolean' ? r.autoStart : true,
+    mobileRelay: typeof r.mobileRelay === 'boolean' ? r.mobileRelay : false,
     sharedProjects: normalizeSharedProjects(
       Array.isArray(r.sharedProjects) ? (r.sharedProjects as string[]) : undefined
     )
@@ -115,21 +117,20 @@ function makeHostError(code: string, message: string): Error & { code: string } 
   return err
 }
 
-function validatePort(
+function assertValidPort(
   port: number,
   configs: readonly InstanceConfig[],
   excludeId?: string
 ): void {
-  if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+  const check = validatePortCandidate(port, configs, excludeId)
+  if (check.ok) return
+  if (check.code === 'range') {
     throw makeHostError('invalid_params', 'Port must be an integer between 1024 and 65535')
   }
-  if (port === RESERVED_MAIN_ORCA_PORT) {
+  if (check.code === 'reserved') {
     throw makeHostError('invalid_params', `Port ${RESERVED_MAIN_ORCA_PORT} is reserved for main Orca`)
   }
-  const clash = configs.find((c) => c.id !== excludeId && c.port === port)
-  if (clash) {
-    throw makeHostError('conflict', `Port ${port} is already assigned to "${clash.name}"`)
-  }
+  throw makeHostError('conflict', `Port ${port} is already assigned to "${check.conflictName}"`)
 }
 
 interface ActiveWorkerState {
@@ -215,10 +216,7 @@ function computeStatusBar(state: ActiveWorkerState): {
   let tone: 'neutral' | 'success' | 'warning' = 'neutral'
   if (errored > 0) {
     tone = 'warning'
-  } else if (
-    running > 0 &&
-    (autoStartTotal === 0 || autoStartRunning === autoStartTotal)
-  ) {
+  } else if (running > 0 && (autoStartTotal === 0 || autoStartRunning === autoStartTotal)) {
     tone = 'success'
   }
 
@@ -305,6 +303,35 @@ async function startAllAutoInternal(
   return { startedIds, failed }
 }
 
+async function restartAllRunningInternal(
+  state: ActiveWorkerState
+): Promise<{ restartedIds: string[]; failed: { id: string; error: string }[] }> {
+  const targets = state.configs.filter((cfg) => {
+    const st = state.manager.getRuntime(cfg.id).status
+    return st === 'running' || st === 'starting'
+  })
+
+  const restartedIds: string[] = []
+  const failed: { id: string; error: string }[] = []
+
+  await Promise.allSettled(
+    targets.map(async (cfg) => {
+      try {
+        const rt = await state.manager.restart(cfg)
+        if (rt.status === 'running') {
+          restartedIds.push(cfg.id)
+        } else {
+          failed.push({ id: cfg.id, error: rt.lastError ?? `Ended in status ${rt.status}` })
+        }
+      } catch (err) {
+        failed.push({ id: cfg.id, error: err instanceof Error ? err.message : String(err) })
+      }
+    })
+  )
+
+  return { restartedIds, failed }
+}
+
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   if (activeState && !activeState.deactivated) {
     await deactivate()
@@ -388,7 +415,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
     const slug = uniqueSlug(slugifyInstanceName(input.slug?.trim() || name), state.configs)
     const port = input.port ?? allocateNextPort(state.configs)
-    validatePort(port, state.configs)
+    assertValidPort(port, state.configs)
 
     const bind = input.bind?.trim() || DEFAULT_BIND_ADDRESS
     const dataDir = input.dataDir?.trim() || `${DEFAULT_DATA_ROOT_DISPLAY}/${slug}`
@@ -400,6 +427,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       port,
       bind,
       autoStart: input.autoStart ?? true,
+      mobileRelay: Boolean(input.mobileRelay),
       sharedProjects: normalizeSharedProjects(input.sharedProjects)
     }
     if (input.pairingAddress?.trim()) {
@@ -416,13 +444,19 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   orca.panels.handle('instances.update', async (input: UpdateInstanceInput) => {
     const cfg = findConfigOrThrow(state, input.id)
+    const prevPort = cfg.port
+    const prevBind = cfg.bind
+    const prevPairingAddress = cfg.pairingAddress ?? ''
+    const prevDataDir = cfg.dataDir
+    const prevRelay = Boolean(cfg.mobileRelay)
+
     if (input.name !== undefined) {
       const nextName = input.name.trim()
       if (!nextName) throw makeHostError('invalid_params', 'Instance name cannot be empty')
       cfg.name = nextName
     }
     if (input.port !== undefined) {
-      validatePort(input.port, state.configs, cfg.id)
+      assertValidPort(input.port, state.configs, cfg.id)
       cfg.port = input.port
     }
     if (input.bind !== undefined) {
@@ -446,8 +480,27 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (input.autoStart !== undefined) {
       cfg.autoStart = Boolean(input.autoStart)
     }
+    if (input.mobileRelay !== undefined) {
+      cfg.mobileRelay = Boolean(input.mobileRelay)
+    }
     if (input.sharedProjects !== undefined) {
       cfg.sharedProjects = normalizeSharedProjects(input.sharedProjects)
+    }
+
+    const runtimeChanged =
+      cfg.port !== prevPort ||
+      cfg.bind !== prevBind ||
+      (cfg.pairingAddress ?? '') !== prevPairingAddress ||
+      cfg.dataDir !== prevDataDir
+
+    const rt = state.manager.getRuntime(cfg.id)
+    if (runtimeChanged && (rt.status === 'running' || rt.status === 'starting')) {
+      state.manager.markPendingRestart(cfg.id)
+    } else if (Boolean(cfg.mobileRelay) !== prevRelay && rt.status === 'running') {
+      // Relay toggle applies on `orca pair --mobile --relay` without restarting serve.
+      void state.manager.refreshPairing(cfg, false).catch((err) => {
+        orca.log(`Refresh pairing after relay toggle failed: ${err instanceof Error ? err.message : String(err)}`)
+      })
     }
 
     await saveConfigs(state)
@@ -498,6 +551,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return { ...res, snapshot }
   })
 
+  orca.panels.handle('instances.restartAll', async () => {
+    const res = await restartAllRunningInternal(state)
+    const snapshot = buildSnapshot(state)
+    broadcastChange(state)
+    return { ...res, snapshot }
+  })
+
   orca.panels.handle('instances.stopAll', async () => {
     const stoppedIds = await state.manager.stopAll()
     const snapshot = buildSnapshot(state)
@@ -522,6 +582,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return { instance: buildInstanceView(state, cfg), linkedEnvName, snapshot }
   })
 
+  orca.panels.handle('instances.unlinkFromMain', async ({ id }) => {
+    const cfg = findConfigOrThrow(state, id)
+    const { unlinkedEnvName } = await state.manager.unlinkFromMain(cfg)
+    delete cfg.linkedEnvName
+    await saveConfigs(state)
+    const snapshot = buildSnapshot(state)
+    broadcastChange(state)
+    return { instance: buildInstanceView(state, cfg), unlinkedEnvName, snapshot }
+  })
+
   orca.panels.handle('instances.syncSharedProjects', async ({ id }) => {
     const cfg = findConfigOrThrow(state, id)
     const result = await state.manager.syncSharedProjects(cfg)
@@ -541,6 +611,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const res = await startAllAutoInternal(state)
     broadcastChange(state)
     return `Started ${res.startedIds.length} auto-start instance(s)${res.failed.length > 0 ? `, ${res.failed.length} failed` : ''}.`
+  })
+
+  orca.commands.register('instance-hub.restartAll', async () => {
+    const res = await restartAllRunningInternal(state)
+    broadcastChange(state)
+    return `Restarted ${res.restartedIds.length} running instance(s)${res.failed.length > 0 ? `, ${res.failed.length} failed` : ''}.`
   })
 
   orca.commands.register('instance-hub.stopAll', async () => {

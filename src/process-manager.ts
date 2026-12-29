@@ -5,10 +5,13 @@ import {
   buildSubInstanceEnv,
   expandHomeDir,
   fetchPairingInfo,
+  isLoopbackBind,
   linkInstanceToMain,
   parseServeOutputLine,
   resolveOrcaCli,
+  sanitizeServeLogLine,
   syncSharedProjectsToInstance,
+  unlinkInstanceFromMain,
   type CliExecResult
 } from './pairing.ts'
 import {
@@ -18,6 +21,7 @@ import {
   type PairingInfo,
   type SyncSharedProjectsResult
 } from './protocol.ts'
+import { renderQrPngDataUrl } from './qr.ts'
 
 export interface ReadableChunkStream {
   on(event: 'data', listener: (chunk: string | Uint8Array) => void): unknown
@@ -110,14 +114,23 @@ export function createNodeProcessRunner(): ProcessRunner {
   }
 }
 
-export function shouldUseMobilePairingFlag(config: Pick<InstanceConfig, 'bind' | 'pairingAddress'>): boolean {
-  const bind = config.bind.trim()
+export function shouldUseMobilePairingFlag(
+  config: Pick<InstanceConfig, 'bind' | 'pairingAddress'>
+): boolean {
   const hasPairingAddress = Boolean(config.pairingAddress?.trim())
   if (hasPairingAddress) return true
-  return bind !== '127.0.0.1' && bind !== '::1'
+  return !isLoopbackBind(config.bind)
 }
 
-export function buildServeArgs(config: Pick<InstanceConfig, 'port' | 'bind' | 'pairingAddress'>): string[] {
+export function shouldFetchMobilePairing(
+  config: Pick<InstanceConfig, 'bind' | 'pairingAddress' | 'mobileRelay'>
+): boolean {
+  return shouldUseMobilePairingFlag(config) || Boolean(config.mobileRelay)
+}
+
+export function buildServeArgs(
+  config: Pick<InstanceConfig, 'port' | 'bind' | 'pairingAddress'>
+): string[] {
   const args = ['serve', '--port', String(config.port), '--bind', config.bind.trim() || '0.0.0.0']
   const pairingAddress = config.pairingAddress?.trim()
   if (pairingAddress) {
@@ -144,6 +157,18 @@ export interface ProcessManagerOptions {
   log?: (message: string) => void
 }
 
+function clearRuntimeEndpoints(runtime: InstanceRuntime): void {
+  delete runtime.pid
+  delete runtime.startedAt
+  delete runtime.browserUrl
+  delete runtime.mobilePairingUrl
+  delete runtime.mobileQrDataUrl
+  delete runtime.mobileConnectionMode
+  delete runtime.mobilePairingHint
+  delete runtime.desktopPairingCode
+  delete runtime.pendingRestart
+}
+
 export class InstanceProcessManager {
   private readonly runner: ProcessRunner
   private readonly cliCommand: string
@@ -162,6 +187,7 @@ export class InstanceProcessManager {
   private readonly stoppingIds = new Set<string>()
   private readonly exitWaiters = new Map<string, Array<() => void>>()
   private readonly startupTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly autoPairingAttempted = new Set<string>()
 
   constructor(options: ProcessManagerOptions = {}) {
     this.runner = options.runner ?? createNodeProcessRunner()
@@ -170,7 +196,7 @@ export class InstanceProcessManager {
     this.cliCommand =
       options.cliCommand ?? resolveOrcaCli(this.baseEnv, (p) => this.runner.pathExists(p))
     this.gracefulStopTimeoutMs = options.gracefulStopTimeoutMs ?? 2500
-    this.readyFallbackMs = options.readyFallbackMs ?? 4000
+    this.readyFallbackMs = options.readyFallbackMs ?? 30000
     this.logLimit = options.logLimit ?? MAX_INSTANCE_LOG_LINES
     this.onStateChange = options.onStateChange
     this.onUnexpectedExit = options.onUnexpectedExit
@@ -183,6 +209,7 @@ export class InstanceProcessManager {
     if (existing) {
       return {
         ...existing,
+        ...(existing.lastProjectSync ? { lastProjectSync: { ...existing.lastProjectSync } } : {}),
         logs: [...existing.logs]
       }
     }
@@ -191,7 +218,16 @@ export class InstanceProcessManager {
 
   removeRuntime(id: string): void {
     this.clearStartupTimer(id)
+    this.autoPairingAttempted.delete(id)
     this.runtimes.delete(id)
+  }
+
+  markPendingRestart(id: string): void {
+    const runtime = this.runtimes.get(id)
+    if (runtime && (runtime.status === 'running' || runtime.status === 'starting')) {
+      runtime.pendingRestart = true
+      this.emitStateChange()
+    }
   }
 
   getActivePids(): Record<string, number> {
@@ -244,6 +280,7 @@ export class InstanceProcessManager {
       status: 'starting',
       logs: current ? [...current.logs] : []
     }
+    this.autoPairingAttempted.delete(config.id)
     this.runtimes.set(config.id, runtime)
     this.appendLog(config.id, `[instance-hub] Starting: ${this.cliCommand} ${args.join(' ')}`)
     this.emitStateChange()
@@ -282,13 +319,34 @@ export class InstanceProcessManager {
       resolveStartup(this.getRuntime(config.id))
     }
 
-    const markRunning = () => {
-      if (runtime.status !== 'starting') return
+    const triggerAutoPairing = () => {
+      if (this.autoPairingAttempted.has(config.id)) return
+      if (this.children.get(config.id) !== child || runtime.status !== 'running') return
+      this.autoPairingAttempted.add(config.id)
+
+      void this.refreshPairing(config, false, { silentLog: true }).catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err)
+        this.appendLog(config.id, `[warn] Auto-fetch pairing failed: ${msg}`)
+        this.emitStateChange()
+      })
+    }
+
+    const markRunning = (fromReadyEvent: boolean) => {
+      if (runtime.status !== 'starting') {
+        if (fromReadyEvent && runtime.status === 'running') {
+          this.autoPairingAttempted.delete(config.id)
+          triggerAutoPairing()
+        }
+        return
+      }
       runtime.status = 'running'
       runtime.startedAt = Date.now()
       delete runtime.lastError
+      delete runtime.pendingRestart
       this.emitStateChange()
       finishStartup()
+
+      triggerAutoPairing()
 
       if (config.sharedProjects.length > 0) {
         void this.syncSharedProjects(config).catch((err) => {
@@ -320,19 +378,19 @@ export class InstanceProcessManager {
 
     const fallbackTimer = setTimeout(() => {
       if (this.children.get(config.id) === child && runtime.status === 'starting') {
-        markRunning()
+        markRunning(false)
       }
     }, this.readyFallbackMs)
     this.startupTimers.set(config.id, fallbackTimer)
 
     child.on('error', (err) => {
       this.clearStartupTimer(config.id)
+      this.autoPairingAttempted.delete(config.id)
       if (this.children.get(config.id) === child) {
         this.children.delete(config.id)
       }
       const intentional = this.stoppingIds.delete(config.id)
-      delete runtime.pid
-      delete runtime.startedAt
+      clearRuntimeEndpoints(runtime)
       if (intentional) {
         runtime.status = 'stopped'
       } else {
@@ -349,12 +407,12 @@ export class InstanceProcessManager {
 
     child.on('exit', (code, signal) => {
       this.clearStartupTimer(config.id)
+      this.autoPairingAttempted.delete(config.id)
       if (this.children.get(config.id) === child) {
         this.children.delete(config.id)
       }
       const intentional = this.stoppingIds.delete(config.id)
-      delete runtime.pid
-      delete runtime.startedAt
+      clearRuntimeEndpoints(runtime)
 
       if (intentional) {
         runtime.status = 'stopped'
@@ -392,8 +450,7 @@ export class InstanceProcessManager {
     if (!child) {
       if (runtime) {
         runtime.status = 'stopped'
-        delete runtime.pid
-        delete runtime.startedAt
+        clearRuntimeEndpoints(runtime)
         this.emitStateChange()
       }
       return this.getRuntime(id)
@@ -401,6 +458,7 @@ export class InstanceProcessManager {
 
     this.stoppingIds.add(id)
     this.clearStartupTimer(id)
+    this.autoPairingAttempted.delete(id)
     if (runtime) {
       runtime.status = 'stopping'
       this.appendLog(id, '[instance-hub] Stopping instance (SIGTERM)...')
@@ -440,8 +498,7 @@ export class InstanceProcessManager {
         this.stoppingIds.delete(id)
         if (runtime) {
           runtime.status = 'stopped'
-          delete runtime.pid
-          delete runtime.startedAt
+          clearRuntimeEndpoints(runtime)
         }
         await this.persistPids()
         this.emitStateChange()
@@ -463,7 +520,11 @@ export class InstanceProcessManager {
     return activeIds
   }
 
-  async refreshPairing(config: InstanceConfig, rotate = false): Promise<PairingInfo> {
+  async refreshPairing(
+    config: InstanceConfig,
+    rotate = false,
+    options?: { silentLog?: boolean }
+  ): Promise<PairingInfo> {
     const runtime = this.runtimes.get(config.id)
     if (!runtime || runtime.status !== 'running') {
       throw new Error('Instance must be running to fetch pairing information')
@@ -477,15 +538,26 @@ export class InstanceProcessManager {
       {
         rotate,
         homeDir: this.homeDir,
-        includeMobile: shouldUseMobilePairingFlag(config),
-        includeDesktop: true
+        includeMobile: shouldFetchMobilePairing(config),
+        includeDesktop: true,
+        relay: Boolean(config.mobileRelay)
       }
     )
 
     if (pairing.browserUrl) runtime.browserUrl = pairing.browserUrl
     if (pairing.mobilePairingUrl) runtime.mobilePairingUrl = pairing.mobilePairingUrl
+    if (pairing.mobileQrDataUrl) runtime.mobileQrDataUrl = pairing.mobileQrDataUrl
+    if (pairing.mobileConnectionMode) runtime.mobileConnectionMode = pairing.mobileConnectionMode
+    if (pairing.mobilePairingHint) {
+      runtime.mobilePairingHint = pairing.mobilePairingHint
+    } else {
+      delete runtime.mobilePairingHint
+    }
     if (pairing.desktopPairingCode) runtime.desktopPairingCode = pairing.desktopPairingCode
-    this.appendLog(config.id, `[instance-hub] Pairing info ${rotate ? 'rotated' : 'refreshed'}`)
+
+    if (!options?.silentLog) {
+      this.appendLog(config.id, `[instance-hub] Pairing info ${rotate ? 'rotated' : 'refreshed'}`)
+    }
     this.emitStateChange()
     return pairing
   }
@@ -533,6 +605,18 @@ export class InstanceProcessManager {
     return { linkedEnvName }
   }
 
+  async unlinkFromMain(config: InstanceConfig): Promise<{ unlinkedEnvName: string }> {
+    const { unlinkedEnvName } = await unlinkInstanceFromMain(
+      (cmd, args, opts) => this.runner.execFile(cmd, args, opts),
+      this.cliCommand,
+      this.baseEnv,
+      config
+    )
+    this.appendLog(config.id, `[instance-hub] Unlinked "${unlinkedEnvName}" from main Orca`)
+    this.emitStateChange()
+    return { unlinkedEnvName }
+  }
+
   async syncSharedProjects(config: InstanceConfig): Promise<SyncSharedProjectsResult> {
     const runtime = this.runtimes.get(config.id)
     if (!runtime || runtime.status !== 'running') {
@@ -550,6 +634,14 @@ export class InstanceProcessManager {
       }
     )
 
+    runtime.lastProjectSync = {
+      at: Date.now(),
+      synced: result.synced.length,
+      skipped: result.skipped.length,
+      failed: result.failed.length,
+      ...(result.failed[0]?.error ? { lastError: result.failed[0].error } : {})
+    }
+
     this.appendLog(
       config.id,
       `[instance-hub] Shared projects synced=${result.synced.length} skipped=${result.skipped.length} failed=${result.failed.length}`
@@ -564,22 +656,31 @@ export class InstanceProcessManager {
     rawLine: string,
     source: 'stdout' | 'stderr',
     mobileMode: boolean,
-    markRunning: () => void
+    markRunning: (fromReadyEvent: boolean) => void
   ): void {
     const line = rawLine.trimEnd()
     if (!line) return
 
-    this.appendLog(id, source === 'stderr' ? `[stderr] ${line}` : line)
+    const cleanLog = sanitizeServeLogLine(line)
+    this.appendLog(id, source === 'stderr' ? `[stderr] ${cleanLog}` : cleanLog)
     const parsed = parseServeOutputLine(line, { mobileMode })
 
     let changed = true
     if (parsed.browserUrl) runtime.browserUrl = parsed.browserUrl
-    if (parsed.mobilePairingUrl) runtime.mobilePairingUrl = parsed.mobilePairingUrl
+    if (parsed.mobilePairingUrl) {
+      runtime.mobilePairingUrl = parsed.mobilePairingUrl
+      try {
+        runtime.mobileQrDataUrl = renderQrPngDataUrl(parsed.mobilePairingUrl)
+      } catch {
+        // ignore if payload exceeds capacity
+      }
+    }
+    if (parsed.mobileConnectionMode) runtime.mobileConnectionMode = parsed.mobileConnectionMode
     if (parsed.desktopPairingCode) runtime.desktopPairingCode = parsed.desktopPairingCode
     if (parsed.error) runtime.lastError = parsed.error
 
-    if (parsed.ready && runtime.status === 'starting') {
-      markRunning()
+    if (parsed.ready) {
+      markRunning(true)
       changed = false
     }
 

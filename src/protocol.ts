@@ -11,8 +11,18 @@ export interface InstanceConfig {
   bind: string
   pairingAddress?: string
   autoStart: boolean
+  /** When true, mobile pairing uses `orca pair --mobile --relay` for remote access outside LAN. */
+  mobileRelay?: boolean
   sharedProjects: string[]
   linkedEnvName?: string
+}
+
+export interface ProjectSyncSummary {
+  at: number
+  synced: number
+  skipped: number
+  failed: number
+  lastError?: string
 }
 
 export interface InstanceRuntime {
@@ -22,7 +32,16 @@ export interface InstanceRuntime {
   lastError?: string
   browserUrl?: string
   mobilePairingUrl?: string
+  /** Crisp black-on-white PNG data URI (`data:image/png;base64,...`) with 4-module white quiet zone. */
+  mobileQrDataUrl?: string
+  /** E.g. `local-only` or `relay`, reported by `orca pair --mobile --json`. */
+  mobileConnectionMode?: string
+  /** Helpful guidance when mobile pairing or relay cannot be minted (e.g. `orca auth login`). */
+  mobilePairingHint?: string
   desktopPairingCode?: string
+  /** True when runtime-affecting config changed while running; cleared on restart/stop. */
+  pendingRestart?: boolean
+  lastProjectSync?: ProjectSyncSummary
   logs: string[]
 }
 
@@ -54,6 +73,7 @@ export interface CreateInstanceInput {
   bind?: string
   pairingAddress?: string
   autoStart?: boolean
+  mobileRelay?: boolean
   sharedProjects?: string[]
 }
 
@@ -65,12 +85,16 @@ export interface UpdateInstanceInput {
   bind?: string
   pairingAddress?: string
   autoStart?: boolean
+  mobileRelay?: boolean
   sharedProjects?: string[]
 }
 
 export interface PairingInfo {
   browserUrl?: string
   mobilePairingUrl?: string
+  mobileQrDataUrl?: string
+  mobileConnectionMode?: string
+  mobilePairingHint?: string
   desktopPairingCode?: string
 }
 
@@ -112,6 +136,24 @@ export function allocateNextPort(
   return candidate
 }
 
+export function validatePortCandidate(
+  port: number,
+  configs: readonly Pick<InstanceConfig, 'id' | 'name' | 'port'>[],
+  excludeId?: string
+): { ok: true } | { ok: false; code: 'range' | 'reserved' | 'conflict'; conflictName?: string } {
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+    return { ok: false, code: 'range' }
+  }
+  if (port === RESERVED_MAIN_ORCA_PORT) {
+    return { ok: false, code: 'reserved' }
+  }
+  const clash = configs.find((c) => c.id !== excludeId && c.port === port)
+  if (clash) {
+    return { ok: false, code: 'conflict', conflictName: clash.name }
+  }
+  return { ok: true }
+}
+
 declare module 'orca' {
   interface PluginRequests {
     'instances.list': { output: InstancesSnapshot }
@@ -146,6 +188,13 @@ declare module 'orca' {
         snapshot: InstancesSnapshot
       }
     }
+    'instances.restartAll': {
+      output: {
+        restartedIds: string[]
+        failed: { id: string; error: string }[]
+        snapshot: InstancesSnapshot
+      }
+    }
     'instances.stopAll': {
       output: { stoppedIds: string[]; snapshot: InstancesSnapshot }
     }
@@ -156,6 +205,10 @@ declare module 'orca' {
     'instances.linkToMain': {
       input: { id: string; envName?: string }
       output: { instance: InstanceView; linkedEnvName: string; snapshot: InstancesSnapshot }
+    }
+    'instances.unlinkFromMain': {
+      input: { id: string }
+      output: { instance: InstanceView; unlinkedEnvName: string; snapshot: InstancesSnapshot }
     }
     'instances.syncSharedProjects': {
       input: { id: string }

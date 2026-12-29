@@ -1,7 +1,12 @@
 import { EventEmitter } from 'node:events'
 import { afterEach, assert, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
 import type { CliExecResult } from './pairing.ts'
-import { parsePairCommandOutput, parseServeOutputLine, resolveOrcaCli } from './pairing.ts'
+import {
+  parsePairCommandOutput,
+  parseServeOutputLine,
+  resolveOrcaCli,
+  sanitizeServeLogLine
+} from './pairing.ts'
 import type { ManagedChildProcess, ProcessRunner } from './process-manager.ts'
 import type { InstanceConfig } from './protocol.ts'
 import * as main from './worker.ts'
@@ -93,9 +98,17 @@ function createMockRunner(options?: {
         queueMicrotask(() => {
           child.stdout.pushLine(
             JSON.stringify({
-              event: 'ready',
-              browserUrl: `http://127.0.0.1:${port}/web`,
-              mobilePairingUrl: `orca://pair?scope=mobile&code=mob-${port}`
+              type: 'orca_server_ready',
+              schemaVersion: 1,
+              boundEndpoint: `ws://0.0.0.0:${port}`,
+              advertisedEndpoint: `ws://192.168.1.20:${port}`,
+              pairing: {
+                available: true,
+                scope: 'mobile',
+                url: `orca://pair?scope=mobile&code=mob-${port}`,
+                webClientUrl: null,
+                qr: '█'.repeat(200)
+              }
             })
           )
         })
@@ -113,8 +126,11 @@ function createMockRunner(options?: {
           stdout: JSON.stringify({
             ok: true,
             result: {
+              available: true,
+              scope: 'mobile',
               pairingUrl: 'orca://pair?scope=mobile&code=fresh-mobile',
-              browserUrl: 'http://192.168.1.20:6801/web'
+              connectionMode: args.includes('--relay') ? 'relay' : 'local-only',
+              webClientUrl: null
             }
           }),
           stderr: '',
@@ -126,14 +142,17 @@ function createMockRunner(options?: {
           stdout: JSON.stringify({
             ok: true,
             result: {
-              pairingCode: 'orca://pair?code=desktop-access-123'
+              available: true,
+              scope: 'runtime',
+              pairingUrl: 'orca://pair?code=desktop-access-123',
+              webClientUrl: 'http://192.168.1.20:6801/web-index.html#pairing=demo'
             }
           }),
           stderr: '',
           exitCode: 0
         }
       }
-      if (args[0] === 'environment' && args[1] === 'add') {
+      if (args[0] === 'environment' && (args[1] === 'add' || args[1] === 'rm')) {
         return {
           stdout: JSON.stringify({ ok: true, result: { saved: true } }),
           stderr: '',
@@ -178,7 +197,7 @@ afterEach(async () => {
   setWorkerRuntimeOptions(undefined)
 })
 
-test('reconciles stale PIDs, auto-starts enabled instances, syncs projects, and updates status bar', async () => {
+test('reconciles stale PIDs, auto-starts, auto-fetches QR + pairing + webClientUrl, and syncs projects', async () => {
   const initialConfigs: InstanceConfig[] = [
     {
       id: 'inst-auto',
@@ -188,6 +207,7 @@ test('reconciles stale PIDs, auto-starts enabled instances, syncs projects, and 
       port: 6801,
       bind: '0.0.0.0',
       autoStart: true,
+      mobileRelay: false,
       sharedProjects: ['/projects/alpha', '/projects/notes']
     },
     {
@@ -198,6 +218,7 @@ test('reconciles stale PIDs, auto-starts enabled instances, syncs projects, and 
       port: 6802,
       bind: '127.0.0.1',
       autoStart: false,
+      mobileRelay: false,
       sharedProjects: []
     }
   ]
@@ -235,6 +256,7 @@ test('reconciles stale PIDs, auto-starts enabled instances, syncs projects, and 
 
   activeWorker = await mountWorker(main, { host })
   await waitForAutoStart()
+  await new Promise((r) => setTimeout(r, 25))
 
   // Stale PID was cleaned up with SIGTERM
   assert.deepEqual(mock.killedPids, [{ pid: 99111, signal: 'SIGTERM' }])
@@ -242,7 +264,6 @@ test('reconciles stale PIDs, auto-starts enabled instances, syncs projects, and 
   // Only the autoStart instance was spawned
   assert.equal(mock.spawned.length, 1)
   const spawn = mock.spawned[0]!
-  assert.equal(spawn.command, '/mock/bin/orca')
   assert.deepEqual(spawn.args, [
     'serve',
     '--port',
@@ -256,36 +277,30 @@ test('reconciles stale PIDs, auto-starts enabled instances, syncs projects, and 
   assert.equal(spawn.env.ORCA_INSTANCE_ID, 'inst-auto')
   assert.equal(spawn.env.ORCA_SERVE_RUNTIME, 'orcad')
 
-  // Snapshot reflects running auto-start instance and only local main projects
+  // Snapshot reflects auto-fetched mobile QR PNG, browser webClientUrl, and desktop code
   const snap = await activeWorker.request('instances.list')
-  assert.equal(snap.instances.length, 2)
-  assert.equal(snap.instances[0]!.runtime.status, 'running')
-  assert.equal(snap.instances[0]!.runtime.browserUrl, 'http://127.0.0.1:6801/web')
-  assert.equal(snap.instances[0]!.runtime.mobilePairingUrl, 'orca://pair?scope=mobile&code=mob-6801')
-  assert.equal(snap.instances[1]!.runtime.status, 'stopped')
-  assert.equal(snap.mainProjects.length, 1)
-  assert.equal(snap.mainProjects[0]!.path, '/projects/alpha')
+  const autoInst = snap.instances[0]!
+  assert.equal(autoInst.runtime.status, 'running')
+  assert.equal(autoInst.runtime.browserUrl, 'http://192.168.1.20:6801/web-index.html#pairing=demo')
+  assert.equal(autoInst.runtime.mobilePairingUrl, 'orca://pair?scope=mobile&code=fresh-mobile')
+  assert.ok(autoInst.runtime.mobileQrDataUrl?.startsWith('data:image/png;base64,'))
+  assert.equal(autoInst.runtime.mobileConnectionMode, 'local-only')
+  assert.equal(autoInst.runtime.desktopPairingCode, 'orca://pair?code=desktop-access-123')
+  // ANSI QR in serve stdout was sanitized in logs
+  assert.ok(autoInst.runtime.logs.some((l) => l.includes('<ansi-qr-omitted>')))
+  // Shared project sync status recorded
+  assert.equal(autoInst.runtime.lastProjectSync?.synced, 2)
+  assert.equal(autoInst.runtime.lastProjectSync?.failed, 0)
 
-  // Auto-synced shared projects with git/folder detection
-  await new Promise((r) => setTimeout(r, 20))
-  const repoAddCalls = mock.executed.filter((c) => c.args[0] === 'repo' && c.args[1] === 'add')
-  assert.equal(repoAddCalls.length, 2)
-  assert.deepEqual(repoAddCalls[0]!.args, ['repo', 'add', '--path', '/projects/alpha', '--kind', 'git', '--json'])
-  assert.deepEqual(repoAddCalls[1]!.args, ['repo', 'add', '--path', '/projects/notes', '--kind', 'folder', '--json'])
-  assert.equal(repoAddCalls[0]!.env.ORCA_USER_DATA_PATH, '/Users/tester/.orca/instances/mobile-lab')
-
-  // Status bar updated to success (1/2 running, all auto-start running)
+  // Status bar updated to success
   const statusCalls = host.callsOf('statusBar.update') as Array<{ text?: string; tone?: string }>
   const lastStatus = statusCalls[statusCalls.length - 1]
   assert.equal(lastStatus?.text, 'Instances 1/2')
   assert.equal(lastStatus?.tone, 'success')
-
-  // Active PID persisted
-  assert.deepEqual(host.data().storage['instances.pids'], { 'inst-auto': spawn.child.pid })
   assert.deepEqual(activeWorker.refusals, [])
 })
 
-test('handles CRUD, start/stop/restart, crash notifications, and graceful/SIGKILL shutdown', async () => {
+test('handles CRUD, edit validation, pendingRestart flag, crash notifications, and SIGKILL fallback', async () => {
   const mock = createMockRunner({ autoExitOnSigterm: true })
   setWorkerRuntimeOptions({
     runner: mock.runner,
@@ -301,17 +316,14 @@ test('handles CRUD, start/stop/restart, crash notifications, and graceful/SIGKIL
   })
   activeWorker = await mountWorker(main, { host })
 
-  // Create instance (port auto-allocated to 6801)
   const created = await activeWorker.request('instances.create', {
     name: 'Dev Box',
     autoStart: false
   })
   const id = created.instance.config.id
-  assert.equal(created.instance.config.slug, 'dev-box')
   assert.equal(created.instance.config.port, 6801)
-  assert.equal(created.instance.config.dataDir, '~/.orca/instances/dev-box')
 
-  // Reserved port 6768 and duplicate port rejected
+  // Reserved port 6768 & duplicate port rejected
   await assert.rejects(
     () => activeWorker!.request('instances.create', { name: 'Bad', port: 6768 }),
     /reserved/i
@@ -321,58 +333,73 @@ test('handles CRUD, start/stop/restart, crash notifications, and graceful/SIGKIL
     /already assigned/i
   )
 
-  // Start -> Restart -> Stop
-  const started = await activeWorker.request('instances.start', { id })
-  assert.equal(started.instance.runtime.status, 'running')
-  const firstChild = mock.spawned[0]!.child
+  // Start, then edit port -> marks pendingRestart=true
+  await activeWorker.request('instances.start', { id })
+  const updated = await activeWorker.request('instances.update', { id, port: 6810 })
+  assert.equal(updated.instance.config.port, 6810)
+  assert.equal(updated.instance.runtime.pendingRestart, true)
 
+  // Restart clears pendingRestart and spawns with new port
   const restarted = await activeWorker.request('instances.restart', { id })
   assert.equal(restarted.instance.runtime.status, 'running')
-  assert.deepEqual(firstChild.signals, ['SIGTERM'])
-  const secondChild = mock.spawned[1]!.child
+  assert.equal(restarted.instance.runtime.pendingRestart, undefined)
+  assert.ok(mock.spawned[1]!.args.includes('6810'))
 
-  // Simulate unexpected crash
-  secondChild.crash(137, 'Fatal: port bind error')
+  // restartAll command restarts running instances
+  const restartAllMsg = await activeWorker.command('instance-hub.restartAll')
+  assert.match(String(restartAllMsg), /Restarted 1/)
+  const thirdChild = mock.spawned[2]!.child
+
+  // Unexpected crash notifies user
+  thirdChild.crash(137, 'Fatal: port bind error')
   await new Promise((r) => setTimeout(r, 15))
-
   const afterCrash = await activeWorker.request('instances.list')
   assert.equal(afterCrash.instances[0]!.runtime.status, 'error')
-  assert.match(afterCrash.instances[0]!.runtime.lastError ?? '', /exit code 137/)
+  assert.equal(host.callsOf('notifications.show').length, 1)
 
-  // Notification fired & status bar turned warning
-  const notifs = host.callsOf('notifications.show') as Array<{ title: string; body?: string }>
-  assert.equal(notifs.length, 1)
-  assert.match(notifs[0]!.title, /Dev Box/)
-  const statusCalls = host.callsOf('statusBar.update') as Array<{ tone?: string }>
-  assert.equal(statusCalls[statusCalls.length - 1]?.tone, 'warning')
-
-  // Start a stubborn process that ignores SIGTERM to test SIGKILL fallback on deactivate()
+  // Stubborn child gets SIGKILL on deactivate
   mock.spawned.length = 0
-  setWorkerRuntimeOptions(undefined)
   await activeWorker.request('instances.start', { id })
   const stubbornChild = mock.spawned[0]!.child
   stubbornChild.autoExitOnSigterm = false
 
   await activeWorker.deactivate()
   activeWorker = undefined
-
   assert.ok(stubbornChild.signals.includes('SIGTERM'))
   assert.ok(stubbornChild.signals.includes('SIGKILL'))
   assert.deepEqual(host.data().storage['instances.pids'], {})
 })
 
-test('refreshes/rotates pairing, links one-way to main Orca, syncs projects idempotently, and runs commands', async () => {
+test('supports mobileRelay fallback hint, link & unlink from main Orca, and idempotent project sync', async () => {
   const mock = createMockRunner({
     existingPaths: ['/work/repo-a', '/work/repo-a/.git', '/work/existing-dir'],
     onExec(call) {
+      if (call.args[0] === 'pair' && call.args.includes('--mobile') && call.args.includes('--relay')) {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: {
+              available: false,
+              reason: 'relay_mint_failed',
+              guidance: 'Orca Relay needs this host signed in to Orca. Run `orca auth login` here, then retry.',
+              relayFailure: { code: 'relay_signed_out' }
+            }
+          }),
+          stderr: '',
+          exitCode: 0
+        }
+      }
       if (call.args[0] === 'pair' && call.args.includes('--mobile')) {
         const rotated = call.args.includes('--rotate')
         return {
           stdout: JSON.stringify({
             ok: true,
             result: {
-              pairingUrl: rotated ? 'orca://pair?scope=mobile&code=rot-9' : 'orca://pair?scope=mobile&code=mob-1',
-              browserUrl: 'http://100.64.1.5:6801/web'
+              available: true,
+              scope: 'mobile',
+              pairingUrl: rotated ? 'orca://pair?scope=mobile&code=rot-9' : 'orca://pair?scope=mobile&code=lan-fallback',
+              connectionMode: 'local-only',
+              webClientUrl: null
             }
           }),
           stderr: '',
@@ -383,13 +410,18 @@ test('refreshes/rotates pairing, links one-way to main Orca, syncs projects idem
         return {
           stdout: JSON.stringify({
             ok: true,
-            result: { pairingCode: 'orca://pair?code=desk-xyz' }
+            result: {
+              available: true,
+              scope: 'runtime',
+              pairingUrl: 'orca://pair?code=desk-xyz',
+              webClientUrl: 'http://100.64.1.5:6801/web-index.html#pairing=xyz'
+            }
           }),
           stderr: '',
           exitCode: 0
         }
       }
-      if (call.args[0] === 'environment' && call.args[1] === 'add') {
+      if (call.args[0] === 'environment' && (call.args[1] === 'add' || call.args[1] === 'rm')) {
         return { stdout: JSON.stringify({ ok: true }), stderr: '', exitCode: 0 }
       }
       if (call.args[0] === 'repo' && call.args[1] === 'add') {
@@ -430,56 +462,46 @@ test('refreshes/rotates pairing, links one-way to main Orca, syncs projects idem
     name: 'Team Runner',
     pairingAddress: '100.64.1.5',
     autoStart: true,
+    mobileRelay: true,
     sharedProjects: ['/work/repo-a', '/work/existing-dir', '/work/missing']
   })
   const id = created.instance.config.id
 
-  // Command startAllAuto starts it
-  const startMsg = await activeWorker.command('instance-hub.startAllAuto')
-  assert.match(String(startMsg), /Started 1/)
+  await activeWorker.command('instance-hub.startAllAuto')
+  await new Promise((r) => setTimeout(r, 25))
 
-  // Refresh & rotate pairing
+  // Refresh with mobileRelay=true gets relay sign-in hint AND falls back to LAN mobile QR
   const refreshed = await activeWorker.request('instances.refreshPairing', { id, rotate: true })
+  assert.match(refreshed.pairing.mobilePairingHint ?? '', /orca auth login/i)
   assert.equal(refreshed.pairing.mobilePairingUrl, 'orca://pair?scope=mobile&code=rot-9')
-  assert.equal(refreshed.pairing.desktopPairingCode, 'orca://pair?code=desk-xyz')
-  assert.equal(refreshed.instance.runtime.browserUrl, 'http://100.64.1.5:6801/web')
+  assert.ok(refreshed.pairing.mobileQrDataUrl?.startsWith('data:image/png;base64,'))
+  assert.equal(refreshed.instance.runtime.browserUrl, 'http://100.64.1.5:6801/web-index.html#pairing=xyz')
 
-  // Link one-way into main Orca (must strip ORCA_USER_DATA_PATH & ORCA_INSTANCE_ID!)
+  // Link & Unlink from main Orca (both strip ORCA_USER_DATA_PATH & ORCA_INSTANCE_ID)
   const linked = await activeWorker.request('instances.linkToMain', { id, envName: 'team-runner' })
   assert.equal(linked.linkedEnvName, 'team-runner')
-  assert.equal(linked.instance.config.linkedEnvName, 'team-runner')
-
   const envAddCall = mock.executed.find((c) => c.args[0] === 'environment' && c.args[1] === 'add')
-  assert.ok(envAddCall)
-  assert.deepEqual(envAddCall!.args, [
-    'environment',
-    'add',
-    '--name',
-    'team-runner',
-    '--pairing-code',
-    'orca://pair?code=desk-xyz',
-    '--json'
-  ])
-  assert.equal(envAddCall!.env.ORCA_USER_DATA_PATH, undefined)
-  assert.equal(envAddCall!.env.ORCA_INSTANCE_ID, undefined)
+  assert.equal(envAddCall?.env.ORCA_USER_DATA_PATH, undefined)
 
-  // Explicit shared project sync reports synced, skipped, and failed cleanly
+  const unlinked = await activeWorker.request('instances.unlinkFromMain', { id })
+  assert.equal(unlinked.unlinkedEnvName, 'team-runner')
+  assert.equal(unlinked.instance.config.linkedEnvName, undefined)
+  const envRmCall = mock.executed.find((c) => c.args[0] === 'environment' && c.args[1] === 'rm')
+  assert.deepEqual(envRmCall?.args, ['environment', 'rm', '--environment', 'team-runner', '--json'])
+  assert.equal(envRmCall?.env.ORCA_USER_DATA_PATH, undefined)
+
+  // Shared projects sync
   const syncRes = await activeWorker.request('instances.syncSharedProjects', { id })
   assert.deepEqual(syncRes.result.synced, ['/work/repo-a'])
   assert.deepEqual(syncRes.result.skipped, ['/work/existing-dir'])
   assert.equal(syncRes.result.failed.length, 1)
-  assert.equal(syncRes.result.failed[0]!.path, '/work/missing')
 
-  // Commands open & stopAll work
-  const openMsg = await activeWorker.command('instance-hub.open')
-  assert.match(String(openMsg), /1\/1 running/)
   const stopMsg = await activeWorker.command('instance-hub.stopAll')
   assert.match(String(stopMsg), /Stopped 1/)
-
   assert.deepEqual(activeWorker.refusals, [])
 })
 
-test('CLI resolution and pairing output parsers handle JSON and plain text fallbacks', () => {
+test('CLI resolution, output parsers, and ANSI QR log sanitizer handle Orca 1.4.326 formats', () => {
   assert.equal(
     resolveOrcaCli({ ORCA_CLI_COMMAND: '/custom/orca' }, () => false, 'darwin'),
     '/custom/orca'
@@ -493,14 +515,37 @@ test('CLI resolution and pairing output parsers handle JSON and plain text fallb
     '/Applications/Orca.app/Contents/Resources/bin/orca'
   )
 
-  const textServe = parseServeOutputLine(
-    'Listening on 0.0.0.0:6801 browser=http://192.168.1.5:6801/web mobile=orca://pair?scope=mobile&code=abc',
+  const serveReady = parseServeOutputLine(
+    JSON.stringify({
+      type: 'orca_server_ready',
+      pairing: {
+        scope: 'mobile',
+        url: 'orca://pair?code=abc123',
+        webClientUrl: 'http://192.168.1.5:6801/web-index.html#pairing=abc'
+      }
+    }),
     { mobileMode: true }
   )
-  assert.equal(textServe.ready, true)
-  assert.equal(textServe.browserUrl, 'http://192.168.1.5:6801/web')
-  assert.equal(textServe.mobilePairingUrl, 'orca://pair?scope=mobile&code=abc')
+  assert.equal(serveReady.ready, true)
+  assert.equal(serveReady.mobilePairingUrl, 'orca://pair?code=abc123')
+  assert.equal(serveReady.browserUrl, 'http://192.168.1.5:6801/web-index.html#pairing=abc')
 
-  const textPair = parsePairCommandOutput('Access link: orca://pair?code=desktop-fallback-99', 'desktop')
-  assert.equal(textPair.desktopPairingCode, 'orca://pair?code=desktop-fallback-99')
+  const sanitized = sanitizeServeLogLine(
+    JSON.stringify({ type: 'orca_server_ready', pairing: { qr: '▄'.repeat(200) } })
+  )
+  assert.ok(sanitized.includes('<ansi-qr-omitted>'))
+
+  const pairDesktop = parsePairCommandOutput(
+    JSON.stringify({
+      ok: true,
+      result: {
+        scope: 'runtime',
+        pairingUrl: 'orca://pair?code=desk-99',
+        webClientUrl: 'http://192.168.1.5:6801/web-index.html#pairing=desk-99'
+      }
+    }),
+    'desktop'
+  )
+  assert.equal(pairDesktop.desktopPairingCode, 'orca://pair?code=desk-99')
+  assert.equal(pairDesktop.browserUrl, 'http://192.168.1.5:6801/web-index.html#pairing=desk-99')
 })

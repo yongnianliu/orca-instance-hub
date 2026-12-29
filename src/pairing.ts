@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import type { InstanceConfig, PairingInfo, SyncSharedProjectsResult } from './protocol.ts'
+import { renderQrPngDataUrl } from './qr.ts'
 
 export const MACOS_ORCA_CLI_FALLBACK = '/Applications/Orca.app/Contents/Resources/bin/orca'
 
@@ -21,6 +22,7 @@ export interface ServeLineParseResult {
   ready?: boolean
   browserUrl?: string
   mobilePairingUrl?: string
+  mobileConnectionMode?: string
   desktopPairingCode?: string
   error?: string
 }
@@ -125,7 +127,16 @@ function collectObjects(root: unknown): Record<string, unknown>[] {
     seen.add(curr)
     const record = curr as Record<string, unknown>
     out.push(record)
-    for (const key of ['result', 'data', 'pairing', 'mobilePairing', 'desktopPairing', 'endpoints', 'server']) {
+    for (const key of [
+      'result',
+      'data',
+      'pairing',
+      'mobilePairing',
+      'desktopPairing',
+      'endpoints',
+      'server',
+      'relayFailure'
+    ]) {
       if (record[key] && typeof record[key] === 'object') {
         queue.push(record[key])
       }
@@ -166,6 +177,31 @@ function extractErrorMessage(parsed: unknown): string | undefined {
   return undefined
 }
 
+/** Redacts bulky ANSI terminal QR fields from JSON log lines before storing in runtime.logs. */
+export function sanitizeServeLogLine(line: string): string {
+  const trimmed = line.trim()
+  if (trimmed.startsWith('{') && trimmed.endsWith('}') && trimmed.includes('"qr"')) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>
+      const redact = (node: unknown) => {
+        if (!node || typeof node !== 'object' || Array.isArray(node)) return
+        const rec = node as Record<string, unknown>
+        if (typeof rec.qr === 'string' && rec.qr.length > 64) {
+          rec.qr = '<ansi-qr-omitted>'
+        }
+        for (const val of Object.values(rec)) {
+          if (val && typeof val === 'object') redact(val)
+        }
+      }
+      redact(parsed)
+      return JSON.stringify(parsed)
+    } catch {
+      // fall through
+    }
+  }
+  return line.length > 1000 ? `${line.slice(0, 1000)}…` : line
+}
+
 export function parseServeOutputLine(
   line: string,
   options?: { mobileMode?: boolean }
@@ -186,7 +222,14 @@ export function parseServeOutputLine(
       const objects = collectObjects(parsed)
       for (const obj of objects) {
         if (!result.browserUrl) {
-          const browser = readStringField(obj, ['browserUrl', 'browser_url', 'webUrl', 'web_url'])
+          const browser = readStringField(obj, [
+            'webClientUrl',
+            'web_client_url',
+            'browserUrl',
+            'browser_url',
+            'webUrl',
+            'web_url'
+          ])
           if (browser && isHttpUrl(browser)) {
             result.browserUrl = browser
           }
@@ -202,6 +245,12 @@ export function parseServeOutputLine(
             result.mobilePairingUrl = mobile
           }
         }
+        if (!result.mobileConnectionMode) {
+          const connMode = readStringField(obj, ['connectionMode', 'connection_mode'])
+          if (connMode) {
+            result.mobileConnectionMode = connMode
+          }
+        }
         if (!result.desktopPairingCode) {
           const desktop = readStringField(obj, [
             'desktopPairingCode',
@@ -215,14 +264,28 @@ export function parseServeOutputLine(
           }
         }
 
-        const genericLink = readStringField(obj, ['pairingUrl', 'pairing_url', 'pairingCode', 'pairing_code', 'link', 'url', 'code'])
+        const genericLink = readStringField(obj, [
+          'pairingUrl',
+          'pairing_url',
+          'pairingCode',
+          'pairing_code',
+          'link',
+          'url',
+          'code'
+        ])
         if (genericLink) {
           if (isHttpUrl(genericLink) && !result.browserUrl) {
             result.browserUrl = genericLink
           } else if (isOrcaLink(genericLink)) {
-            const scope = typeof obj.scope === 'string' ? obj.scope : ''
-            const kind = typeof obj.kind === 'string' ? obj.kind : ''
-            if (options?.mobileMode || isMobileLink(genericLink, `${scope} ${kind}`)) {
+            const scope = typeof obj.scope === 'string' ? obj.scope.toLowerCase() : ''
+            const kind = typeof obj.kind === 'string' ? obj.kind.toLowerCase() : ''
+            if (scope === 'runtime' || scope === 'desktop') {
+              if (!result.desktopPairingCode) result.desktopPairingCode = genericLink
+            } else if (
+              scope === 'mobile' ||
+              options?.mobileMode ||
+              isMobileLink(genericLink, `${scope} ${kind}`)
+            ) {
               if (!result.mobilePairingUrl) result.mobilePairingUrl = genericLink
             } else if (!result.desktopPairingCode) {
               result.desktopPairingCode = genericLink
@@ -230,9 +293,11 @@ export function parseServeOutputLine(
           }
         }
 
+        const typeName = typeof obj.type === 'string' ? obj.type.toLowerCase() : ''
         const eventName = typeof obj.event === 'string' ? obj.event.toLowerCase() : ''
         const statusName = typeof obj.status === 'string' ? obj.status.toLowerCase() : ''
         if (
+          typeName === 'orca_server_ready' ||
           eventName === 'ready' ||
           eventName === 'listening' ||
           eventName === 'started' ||
@@ -320,25 +385,50 @@ export function parsePairCommandOutput(stdout: string, mode: 'mobile' | 'desktop
     const objects = collectObjects(parsed)
     for (const obj of objects) {
       if (!info.browserUrl) {
-        const browser = readStringField(obj, ['browserUrl', 'browser_url', 'webUrl', 'web_url'])
+        const browser = readStringField(obj, [
+          'webClientUrl',
+          'web_client_url',
+          'browserUrl',
+          'browser_url',
+          'webUrl',
+          'web_url'
+        ])
         if (browser && isHttpUrl(browser)) {
           info.browserUrl = browser
         }
       }
 
-      if (mode === 'mobile' && !info.mobilePairingUrl) {
-        const mobile = readStringField(obj, [
-          'mobilePairingUrl',
-          'mobile_pairing_url',
-          'pairingUrl',
-          'pairing_url',
-          'url',
-          'link',
-          'code',
-          'pairingCode'
-        ])
-        if (mobile && (isOrcaLink(mobile) || isHttpUrl(mobile))) {
-          info.mobilePairingUrl = mobile
+      if (mode === 'mobile') {
+        if (!info.mobileConnectionMode) {
+          const connMode = readStringField(obj, ['connectionMode', 'connection_mode'])
+          if (connMode) {
+            info.mobileConnectionMode = connMode
+          }
+        }
+        if (obj.available === false && !info.mobilePairingHint) {
+          const hint =
+            readStringField(obj, ['guidance', 'message', 'reason']) ??
+            (obj.relayFailure && typeof obj.relayFailure === 'object'
+              ? readStringField(obj.relayFailure as Record<string, unknown>, ['message', 'code'])
+              : undefined)
+          if (hint) {
+            info.mobilePairingHint = hint
+          }
+        }
+        if (!info.mobilePairingUrl) {
+          const mobile = readStringField(obj, [
+            'mobilePairingUrl',
+            'mobile_pairing_url',
+            'pairingUrl',
+            'pairing_url',
+            'url',
+            'link',
+            'code',
+            'pairingCode'
+          ])
+          if (mobile && (isOrcaLink(mobile) || isHttpUrl(mobile))) {
+            info.mobilePairingUrl = mobile
+          }
         }
       }
 
@@ -399,23 +489,37 @@ function summarizeCliError(result: CliExecResult, fallback: string): string {
   return `${fallback} (exit code ${result.exitCode})`
 }
 
+export function isLoopbackBind(bind: string): boolean {
+  const trimmed = bind.trim()
+  return trimmed === '127.0.0.1' || trimmed === '::1' || trimmed === 'localhost'
+}
+
 export async function fetchPairingInfo(
   execCli: ExecCliFn,
   cliCommand: string,
   baseEnv: Record<string, string | undefined>,
   config: InstanceConfig,
-  options?: { rotate?: boolean; homeDir?: string; includeMobile?: boolean; includeDesktop?: boolean }
+  options?: {
+    rotate?: boolean
+    homeDir?: string
+    includeMobile?: boolean
+    includeDesktop?: boolean
+    relay?: boolean
+  }
 ): Promise<PairingInfo> {
   const env = buildSubInstanceEnv(baseEnv, config, { forServe: false, homeDir: options?.homeDir })
-  const includeMobile = options?.includeMobile ?? true
-  const includeDesktop = options?.includeDesktop ?? true
   const address = config.pairingAddress?.trim()
+  const useRelay = options?.relay ?? Boolean(config.mobileRelay)
+  const canUseLanMobile = !isLoopbackBind(config.bind) || Boolean(address)
+  const includeMobile = options?.includeMobile ?? (canUseLanMobile || useRelay)
+  const includeDesktop = options?.includeDesktop ?? true
 
   const combined: PairingInfo = {}
   const errors: string[] = []
 
   if (includeMobile) {
     const mobileArgs = ['pair', '--mobile']
+    if (useRelay) mobileArgs.push('--relay')
     if (address) mobileArgs.push('--address', address)
     if (options?.rotate) mobileArgs.push('--rotate')
     mobileArgs.push('--json')
@@ -424,7 +528,28 @@ export async function fetchPairingInfo(
     if (res.exitCode === 0) {
       const parsed = parsePairCommandOutput(res.stdout, 'mobile')
       if (parsed.mobilePairingUrl) combined.mobilePairingUrl = parsed.mobilePairingUrl
+      if (parsed.mobileConnectionMode) combined.mobileConnectionMode = parsed.mobileConnectionMode
+      if (parsed.mobilePairingHint) combined.mobilePairingHint = parsed.mobilePairingHint
       if (parsed.browserUrl) combined.browserUrl = parsed.browserUrl
+
+      // If Relay failed because host is signed out, fall back to LAN mobile QR while keeping the hint!
+      if (useRelay && !combined.mobilePairingUrl && canUseLanMobile) {
+        const lanArgs = ['pair', '--mobile']
+        if (address) lanArgs.push('--address', address)
+        if (options?.rotate) lanArgs.push('--rotate')
+        lanArgs.push('--json')
+        const fallbackRes = await execCli(cliCommand, lanArgs, { env, timeoutMs: 15000 })
+        if (fallbackRes.exitCode === 0) {
+          const lanParsed = parsePairCommandOutput(fallbackRes.stdout, 'mobile')
+          if (lanParsed.mobilePairingUrl) combined.mobilePairingUrl = lanParsed.mobilePairingUrl
+          if (lanParsed.mobileConnectionMode) {
+            combined.mobileConnectionMode = lanParsed.mobileConnectionMode
+          }
+          if (lanParsed.browserUrl && !combined.browserUrl) {
+            combined.browserUrl = lanParsed.browserUrl
+          }
+        }
+      }
     } else {
       errors.push(`mobile: ${summarizeCliError(res, 'orca pair --mobile failed')}`)
     }
@@ -446,7 +571,21 @@ export async function fetchPairingInfo(
     }
   }
 
-  if (!combined.mobilePairingUrl && !combined.desktopPairingCode && !combined.browserUrl && errors.length > 0) {
+  if (combined.mobilePairingUrl) {
+    try {
+      combined.mobileQrDataUrl = renderQrPngDataUrl(combined.mobilePairingUrl)
+    } catch {
+      // If payload ever exceeds max QR capacity, leave URL usable without crashing.
+    }
+  }
+
+  if (
+    !combined.mobilePairingUrl &&
+    !combined.desktopPairingCode &&
+    !combined.browserUrl &&
+    !combined.mobilePairingHint &&
+    errors.length > 0
+  ) {
     throw new Error(errors.join('; '))
   }
 
@@ -493,6 +632,31 @@ export async function linkInstanceToMain(
   }
 
   return { linkedEnvName, rawOutput: trimmed }
+}
+
+export async function unlinkInstanceFromMain(
+  execCli: ExecCliFn,
+  cliCommand: string,
+  baseEnv: Record<string, string | undefined>,
+  config: InstanceConfig
+): Promise<{ unlinkedEnvName: string }> {
+  const envName = (config.linkedEnvName?.trim() || config.slug).trim()
+  if (!envName) {
+    throw new Error('Instance is not linked to main Orca')
+  }
+
+  const mainEnv = buildMainOrcaEnv(baseEnv)
+  const args = ['environment', 'rm', '--environment', envName, '--json']
+  const res = await execCli(cliCommand, args, { env: mainEnv, timeoutMs: 15000 })
+
+  if (res.exitCode !== 0) {
+    const errMsg = summarizeCliError(res, 'orca environment rm failed')
+    if (!/not found|no such|unknown environment|does not exist/i.test(errMsg)) {
+      throw new Error(errMsg)
+    }
+  }
+
+  return { unlinkedEnvName: envName }
 }
 
 export async function syncSharedProjectsToInstance(

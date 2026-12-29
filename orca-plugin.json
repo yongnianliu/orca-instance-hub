@@ -1,9 +1,36 @@
 {
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
   "manifestVersion": 2,
   "id": "instance-hub",
   "name": "Instance Hub",
-  "version": "0.1.0",
-  "description": "Manage multiple soft-isolated headless Orca sub-instances whose lifecycle follows the main Orca app.",
+  "version": "1.0.0",
+  "description": "Manage multiple soft-isolated headless Orca sub-instances with scannable mobile pairing QR codes, one-way main Orca linking, shared projects, and lifecycle tied to the main Orca app.",
+  "license": "MIT",
+  "author": {
+    "name": "yongnianliu",
+    "url": "https://github.com/yongnianliu"
+  },
+  "repository": "https://github.com/yongnianliu/orca-instance-hub",
+  "homepage": "https://github.com/yongnianliu/orca-instance-hub",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.jpg",
+    "alt": "Instance Hub cover banner showing a central Orca hub connecting to isolated sub-instance cards for credentials, mobile QR pairing, and shared folders"
+  },
+  "screenshots": [
+    {
+      "path": "assets/screenshot-dark.png",
+      "alt": "Instance Hub panel in dark theme showing running sub-instances, scannable mobile QR code, browser URL, main Orca link, shared projects, and edit form",
+      "caption": "Dark theme: managed instances, scannable mobile QR pairing, shared projects, and configuration editor",
+      "theme": "dark"
+    },
+    {
+      "path": "assets/screenshot-light.png",
+      "alt": "Instance Hub panel in light theme showing running sub-instances, scannable mobile QR code, browser URL, main Orca link, shared projects, and edit form",
+      "caption": "Light theme: managed instances, scannable mobile QR pairing, shared projects, and configuration editor",
+      "theme": "light"
+    }
+  ],
   "engines": {
     "orca": ">=1.4.300"
   },
@@ -16,8 +43,7 @@
         "id": "instance-hub",
         "title": "Instance Hub",
         "icon": "layers",
-        "entry": "src/panel.tsx",
-        "ui": "components"
+        "entry": "src/panel.html"
       }
     ],
     "statusBarItems": [
@@ -40,6 +66,11 @@
       {
         "id": "instance-hub.startAllAuto",
         "title": "Instance Hub: Start Auto-Start Instances",
+        "when": "global"
+      },
+      {
+        "id": "instance-hub.restartAll",
+        "title": "Instance Hub: Restart All Running Instances",
         "when": "global"
       },
       {
