@@ -1,0 +1,63 @@
+{
+  "manifestVersion": 2,
+  "id": "instance-hub",
+  "name": "Instance Hub",
+  "version": "0.1.0",
+  "description": "Manage multiple soft-isolated headless Orca sub-instances whose lifecycle follows the main Orca app.",
+  "engines": {
+    "orca": ">=1.4.300"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "instance-hub",
+        "title": "Instance Hub",
+        "icon": "layers",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "instances-status",
+        "text": "Instances 0/0",
+        "icon": "layers",
+        "tone": "neutral",
+        "tooltip": "Instance Hub: managed Orca sub-instances",
+        "alignment": "right",
+        "command": "instance-hub.open"
+      }
+    ],
+    "commands": [
+      {
+        "id": "instance-hub.open",
+        "title": "Instance Hub: Focus & Refresh Status",
+        "when": "global"
+      },
+      {
+        "id": "instance-hub.startAllAuto",
+        "title": "Instance Hub: Start Auto-Start Instances",
+        "when": "global"
+      },
+      {
+        "id": "instance-hub.stopAll",
+        "title": "Instance Hub: Stop All Managed Instances",
+        "when": "global"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "notifications:show"
+    },
+    {
+      "kind": "workspace:read"
+    }
+  ]
+}
