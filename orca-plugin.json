@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "instance-hub",
   "name": "Instance Hub",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Manage multiple soft-isolated headless Orca sub-instances with scannable mobile pairing QR codes, one-way main Orca linking, shared projects, and lifecycle tied to the main Orca app.",
   "license": "MIT",
   "author": {

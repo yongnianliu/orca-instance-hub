@@ -119,16 +119,23 @@ const ICON_PATHS: Record<string, string> = {
   layers: 'M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5'
 }
 
-function makeIcon(name: keyof typeof ICON_PATHS): SVGSVGElement {
+function makeIcon(
+  name: keyof typeof ICON_PATHS,
+  size = 14,
+  className?: string
+): SVGSVGElement {
   const ns = 'http://www.w3.org/2000/svg'
   const svg = document.createElementNS(ns, 'svg')
   svg.setAttribute('viewBox', '0 0 24 24')
+  svg.setAttribute('width', String(size))
+  svg.setAttribute('height', String(size))
   svg.setAttribute('fill', 'none')
   svg.setAttribute('stroke', 'currentColor')
   svg.setAttribute('stroke-width', '2')
   svg.setAttribute('stroke-linecap', 'round')
   svg.setAttribute('stroke-linejoin', 'round')
   svg.setAttribute('aria-hidden', 'true')
+  svg.setAttribute('class', className ? `icon ${className}` : 'icon')
   const path = document.createElementNS(ns, 'path')
   path.setAttribute('d', ICON_PATHS[name] ?? ICON_PATHS.layers)
   svg.appendChild(path)
@@ -158,7 +165,7 @@ function makeButton(options: {
   btn.type = 'button'
   if (options.title) btn.title = options.title
   if (options.disabled) btn.disabled = true
-  if (options.icon) btn.appendChild(makeIcon(options.icon))
+  if (options.icon) btn.appendChild(makeIcon(options.icon, 13))
   if (options.label) btn.appendChild(document.createTextNode(options.label))
   btn.addEventListener('click', options.onClick)
   return btn
@@ -836,7 +843,11 @@ function renderSelectedDetail(item: InstanceView): HTMLElement {
     pairingSec.appendChild(el('div', 'callout callout-warning', runtime.mobilePairingHint))
   }
 
-  if (runtime.mobileQrDataUrl && runtime.mobilePairingUrl) {
+  const hasQr = Boolean(runtime.mobileQrDataUrl && runtime.mobilePairingUrl)
+  const pairingBody = el('div', hasQr ? 'pairing-body has-qr' : 'pairing-body')
+  const pairingDetails = el('div', 'pairing-details stack')
+
+  if (hasQr) {
     const qrCard = el('div', 'qr-card')
     const qrTop = el('div', 'row-between')
     qrTop.style.width = '100%'
@@ -854,12 +865,12 @@ function renderSelectedDetail(item: InstanceView): HTMLElement {
 
     const qrFrame = el('div', 'qr-frame')
     const qrImg = el('img', 'qr-img')
-    qrImg.src = runtime.mobileQrDataUrl
+    qrImg.src = runtime.mobileQrDataUrl!
     qrImg.alt = `${config.name} mobile pairing QR code`
     qrFrame.appendChild(qrImg)
     qrCard.appendChild(qrFrame)
 
-    qrCard.appendChild(el('div', 'small muted', strings.mobileQrSubtitle))
+    qrCard.appendChild(el('div', 'small muted qr-subtitle', strings.mobileQrSubtitle))
 
     const qrActions = el('div', 'row-wrap')
     if (orca.files) {
@@ -881,7 +892,7 @@ function renderSelectedDetail(item: InstanceView): HTMLElement {
       })
     )
     qrCard.appendChild(qrActions)
-    pairingSec.appendChild(qrCard)
+    pairingBody.appendChild(qrCard)
   } else if (runtime.mobilePairingUrl) {
     const mobBox = el('div', 'stack-sm')
     const mobRow = el('div', 'row-between')
@@ -895,7 +906,7 @@ function renderSelectedDetail(item: InstanceView): HTMLElement {
       })
     )
     mobBox.append(mobRow, el('div', 'code-box', runtime.mobilePairingUrl))
-    pairingSec.appendChild(mobBox)
+    pairingDetails.appendChild(mobBox)
   }
 
   if (runtime.browserUrl) {
@@ -923,7 +934,7 @@ function renderSelectedDetail(item: InstanceView): HTMLElement {
     )
     webRow.appendChild(webBtns)
     webBox.append(webRow, el('div', 'code-box', runtime.browserUrl))
-    pairingSec.appendChild(webBox)
+    pairingDetails.appendChild(webBox)
   }
 
   if (runtime.desktopPairingCode) {
@@ -939,11 +950,11 @@ function renderSelectedDetail(item: InstanceView): HTMLElement {
       })
     )
     deskBox.append(deskRow, el('div', 'code-box', runtime.desktopPairingCode))
-    pairingSec.appendChild(deskBox)
+    pairingDetails.appendChild(deskBox)
   }
 
   if (!runtime.mobilePairingUrl && !runtime.browserUrl && !runtime.desktopPairingCode) {
-    pairingSec.appendChild(
+    pairingDetails.appendChild(
       el(
         'div',
         'small muted',
@@ -984,7 +995,9 @@ function renderSelectedDetail(item: InstanceView): HTMLElement {
       })
     )
   }
-  pairingSec.appendChild(linkRow)
+  pairingDetails.appendChild(linkRow)
+  pairingBody.appendChild(pairingDetails)
+  pairingSec.appendChild(pairingBody)
   card.appendChild(pairingSec)
 
   card.appendChild(el('div', 'divider'))
@@ -1119,8 +1132,8 @@ function render(): void {
   const selected = instances.find((i) => i.config.id === state.selectedId) ?? instances[0] ?? null
 
   // Header
-  const header = el('div', 'stack-sm')
-  const titleRow = el('div', 'row-between')
+  const header = el('header', 'app-header')
+  const titleRow = el('div', 'app-header-title-row')
   titleRow.appendChild(el('h2', 'header-title', strings.appTitle))
   const sumCls =
     errorCount > 0
@@ -1131,7 +1144,7 @@ function render(): void {
   titleRow.appendChild(el('span', sumCls, strings.runningSummary(runningCount, instances.length)))
   header.appendChild(titleRow)
 
-  const toolbar = el('div', 'row-wrap')
+  const toolbar = el('div', 'app-toolbar row-wrap')
   toolbar.append(
     makeButton({
       label: strings.btnNew,
@@ -1236,19 +1249,16 @@ function render(): void {
     root.appendChild(notice)
   }
 
-  // Form
-  if (state.form) {
-    root.appendChild(renderForm())
-  }
-
-  // List / Empty / Loading
+  // Main content area: loading / empty / form-only / master-detail workspace
   if (state.loading && state.snapshot === null) {
-    root.appendChild(el('div', 'card small muted', strings.loadingList))
+    root.appendChild(el('div', 'card loading-state small muted', strings.loadingList))
   } else if (instances.length === 0 && !state.form) {
     const empty = el('div', 'empty-state')
-    empty.appendChild(makeIcon('layers'))
-    empty.appendChild(el('strong', undefined, strings.emptyTitle))
-    empty.appendChild(el('div', 'small muted', strings.emptyDesc))
+    const iconWrap = el('div', 'empty-icon-wrap')
+    iconWrap.appendChild(makeIcon('layers', 36, 'empty-state-icon'))
+    empty.appendChild(iconWrap)
+    empty.appendChild(el('strong', 'empty-state-title', strings.emptyTitle))
+    empty.appendChild(el('div', 'small muted empty-state-desc', strings.emptyDesc))
     empty.appendChild(
       makeButton({
         label: strings.btnNew,
@@ -1258,17 +1268,29 @@ function render(): void {
       })
     )
     root.appendChild(empty)
-  } else if (instances.length > 0) {
-    const list = el('div', 'stack-sm')
+  } else if (instances.length === 0 && state.form) {
+    const formWrap = el('div', 'form-only-wrap')
+    formWrap.appendChild(renderForm())
+    root.appendChild(formWrap)
+  } else {
+    const workspace = el('div', 'workspace-grid')
+    const listPane = el('div', 'instance-list-pane stack-sm')
     for (const item of instances) {
-      list.appendChild(renderInstanceRow(item, selected?.config.id === item.config.id))
+      listPane.appendChild(renderInstanceRow(item, selected?.config.id === item.config.id))
     }
-    root.appendChild(list)
-  }
+    workspace.appendChild(listPane)
 
-  // Selected detail card
-  if (selected && !state.form) {
-    root.appendChild(renderSelectedDetail(selected))
+    if (state.form) {
+      const formPane = el('div', 'detail-pane detail-pane-form')
+      formPane.appendChild(renderForm())
+      workspace.appendChild(formPane)
+    } else if (selected) {
+      const detailPane = el('div', 'detail-pane')
+      detailPane.appendChild(renderSelectedDetail(selected))
+      workspace.appendChild(detailPane)
+    }
+
+    root.appendChild(workspace)
   }
 }
 
